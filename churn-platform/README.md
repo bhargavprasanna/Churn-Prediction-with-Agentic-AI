@@ -1,8 +1,9 @@
-# Agentic Churn Platform
-Backend (FastAPI) + agents (Data, ML, Risk, Offer, Visual) + web UI + Android WebView shell. See Setup_and_Run_Guide.pdf.
+# Churn Prediction System
+Per-company accounts, separate **Train** (labelled history) and **Predict** (unlabelled customers) flows, 8 competing models + calibration,
+plan-aware offers, multi-customer review with a sidebar of actions, and a plain-language audit log. See Setup_and_Run_Guide.pdf.
 ```
 pip install -r backend/requirements.txt && python sample_data/make_sample.py
-cd backend && uvicorn app.main:app --host 0.0.0.0 --port 8000     # open http://localhost:8000
-python -m pytest tests -q                                          # from project root
+cd backend && uvicorn app.main:app --host 0.0.0.0 --port 8000        # open http://localhost:8000 and Register your company
+python -m pytest tests -q                                            # from project root (about 2 minutes)
 ```
-APK: push to GitHub and run the "Build APK" workflow (enter your backend URL), or see the PDF for a local Gradle build.
+Data, models and logs live in DATA_DIR (default: ./data). APK: push to GitHub, run the "Build APK" workflow with your backend URL.

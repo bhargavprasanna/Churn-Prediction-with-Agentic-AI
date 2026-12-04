@@ -1,35 +1,48 @@
-import sys, time, pathlib, pytest
+import sys, os, time, pathlib, tempfile, pytest
+os.environ["DATA_DIR"] = tempfile.mkdtemp()
 sys.path.insert(0, str(pathlib.Path(__file__).parents[1] / "backend"))
 from fastapi.testclient import TestClient
 from app.main import app
 c = TestClient(app); D = pathlib.Path(__file__).parents[1] / "sample_data"
-
-def run(name):
-    jid = c.post("/api/jobs", files={"file": (name, open(D / name, "rb"), "text/csv")}).json()["job_id"]
-    for _ in range(120):
-        j = c.get(f"/api/jobs/{jid}").json()
-        if j["state"] in ("Awaiting approval", "Failed"): return jid, j
+def reg(co, user="admin"):
+    r = c.post("/api/auth/register", json={"company": co, "username": user, "password": "Passw0rd!x"}); assert r.status_code == 200, r.text
+    return {"Authorization": "Bearer " + r.json()["token"]}
+def run(path, name, h, name_file=None):
+    jid = c.post(f"/api/{path}", files={"file": (name, open(D / name, "rb"), "text/csv")}, headers=h).json()["job_id"]
+    for _ in range(400):
+        j = c.get(f"/api/jobs/{jid}", headers=h).json()
+        if j["state"] in ("Awaiting approval", "Completed", "Failed"): return jid, j
         time.sleep(.5)
+A = reg("Acme Music"); B = reg("Beta Video")
 
-@pytest.mark.parametrize("f,dom", [("customers.csv", None), ("spotify_users.csv", "music_streaming"), ("netflix_users.csv", "video_streaming"), ("amazon_customers.csv", "e_commerce")])
-def test_domains(f, dom):
-    jid, j = run(f); assert j["state"] == "Awaiting approval", j
-    d = j["dashboard"]; m = d["model"]["metrics"]
-    assert d["model"]["mode"] == "trained_model" and {"random_forest", "logistic_regression", "naive_bayes", "svm", "ensemble_voting", "ensemble_stacking"} <= set(m["held_out"])
-    if dom: assert d["domain"] == dom
-    print(f, d["domain"], "best:", m["selected"], m["held_out"][m["selected"]], "| roles:", d["quality"]["roles"])
-    rows = c.get(f"/api/jobs/{jid}/customers").json(); assert "Email" not in rows[0] and "email" not in rows[0]
-    off = [r for r in rows if r["offer"]]; print("  sample offer:", off[0]["plan"], off[0]["risk_level"], "->", off[0]["offer"]["offer_type"]); print("  insights:", d["insights"][:2])
+def test_auth():
+    assert c.get("/api/jobs").status_code == 401
+    assert c.post("/api/auth/login", json={"company": "Acme Music", "username": "admin", "password": "wrong"}).status_code == 401
+    assert c.post("/api/auth/register", json={"company": "acme music", "username": "x1x", "password": "Passw0rd!x"}).status_code == 400
 
-def test_flow_and_delivery():
-    jid, _ = run("customers.csv"); rows = c.get(f"/api/jobs/{jid}/customers").json()
-    ids = [r["customer_id"] for r in rows if r["offer"]][:5]
-    assert c.post(f"/api/jobs/{jid}/approve", json={"customer_ids": ids}).json()["approved"] == 5
-    assert c.post(f"/api/jobs/{jid}/deliver").json()["processed"] == 5 and c.get(f"/api/jobs/{jid}/export.csv").status_code == 200
+@pytest.mark.parametrize("dom", ["spotify", "netflix", "amazon", "saas"])
+def test_train_then_predict(dom):
+    h = A if dom in ("spotify", "saas") else B
+    _, t = run("train", f"{dom}_train.csv", h); assert t["state"] == "Completed", t
+    ho = t["train_result"]["metrics"]; best = ho["held_out"][ho["selected"]]
+    assert len(ho["held_out"]) >= 7; print(f"\n{dom}: best={ho['selected']} acc={best['accuracy']} bal={best['balanced_accuracy']} recall={best['recall']} auc={best['roc_auc']}")
+    jid, p = run("predict", f"{dom}_predict.csv", h); assert p["state"] == "Awaiting approval", p
+    assert p["dashboard"]["model"]["mode"] == "trained_model" and p["dashboard"]["domain"] and p["dashboard"]["customers_scored"] == 300
+    rows = c.get(f"/api/jobs/{jid}/customers", headers=h).json(); assert not any("email" in str(r).lower() for r in rows[:5])
+    print("  ", p["dashboard"]["high"], "high /", p["dashboard"]["medium"], "medium; avg", p["dashboard"]["avg_score"], "; offer:", next(r for r in rows if r["offer"])["offer"]["offer_type"])
 
-def test_cold_start():
-    _, j = run("customers_no_labels.csv"); assert j["dashboard"]["model"]["mode"] == "rule_based_fallback"
+def test_isolation_and_flow():
+    jid, _ = run("predict", "saas_predict.csv", A)
+    assert c.get(f"/api/jobs/{jid}", headers=B).status_code == 404 and c.get(f"/api/jobs/{jid}/audit", headers=B).status_code in (404,)
+    assert jid not in [j["id"] for j in c.get("/api/jobs", headers=B).json()]
+    ids = [r["customer_id"] for r in c.get(f"/api/jobs/{jid}/customers", headers=A).json() if r["offer"]][:6]
+    assert c.post(f"/api/jobs/{jid}/approve", json={"customer_ids": ids}, headers=A).json()["approved"] == len(ids)
+    assert c.post(f"/api/jobs/{jid}/deliver", headers=A).json()["processed"] == len(ids)
+    log = c.get("/api/audit", headers=A).json(); assert all(e["title"] and e["explanation"] for e in log); assert any(e["event"] == "offers_approved" for e in log)
+    assert not any(e["job_id"] == jid for e in c.get("/api/audit", headers=B).json())
 
-def test_bad_data():
-    jid = c.post("/api/jobs", files={"file": ("x.csv", b"a,b\n1,2\n", "text/csv")}).json()["job_id"]; time.sleep(1)
-    assert c.get(f"/api/jobs/{jid}").json()["state"] == "Failed"
+def test_predict_rejects_wrong_file_and_cold_start():
+    C = reg("Gamma Co"); _, p = run("predict", "spotify_predict.csv", C); assert p["dashboard"]["model"]["mode"] == "rule_based_fallback"
+    _, t = run("train", "spotify_predict.csv", C); assert t["state"] == "Failed" and "churn label" in t["reason"]
+    _, t = run("train", "saas_train.csv", C); assert t["state"] == "Completed"
+    _, p = run("predict", "netflix_predict.csv", C); assert p["state"] == "Failed" and "does not match" in p["reason"], p
